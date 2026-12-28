@@ -33,11 +33,9 @@
 #include "esp_app_desc.h"
 #include "esp_ota_ops.h"
 #include "ota_update.h"
+#include "birdcam_config.h"
 
-#define WIFI_SSID CONFIG_WIFI_SSID
-#define WIFI_PSK  CONFIG_WIFI_PSK
 #define WIFI_CONNECT_TIMEOUT_MS 10000
-#define PIR_GPIO CONFIG_PIR_GPIO
 #define PIR_ACTIVE_LEVEL 0
 #define MQTT_TIMEOUT_MS 15000
 // XIAO ESP32-S3 Sense Camera Pinout
@@ -139,7 +137,7 @@ static bool sync_clock_with_ntp(void)
 {
     ESP_LOGI(TAG, "Starting NTP synchronization");
 
-    esp_sntp_config_t config = ESP_NETIF_SNTP_DEFAULT_CONFIG(CONFIG_NTP_SERVER);
+    esp_sntp_config_t config = ESP_NETIF_SNTP_DEFAULT_CONFIG(birdcam_config.ntp_server);
 
     esp_err_t err = esp_netif_sntp_init(&config);
 
@@ -314,11 +312,11 @@ static esp_err_t mqtt_app_start(void)
     }
 
     esp_mqtt_client_config_t mqtt_cfg = {
-        .broker.address.hostname = CONFIG_BROKER_HOSTNAME,
+        .broker.address.hostname = birdcam_config.mqtt_host,
         .broker.address.transport = MQTT_TRANSPORT_OVER_TCP,
-        .broker.address.port = CONFIG_BROKER_PORT,
-        .credentials.authentication.password = CONFIG_BROKER_PASSWORD,
-        .credentials.username = CONFIG_BROKER_USERNAME,
+        .broker.address.port = birdcam_config.mqtt_port,
+        .credentials.authentication.password = birdcam_config.mqtt_pass,
+        .credentials.username = birdcam_config.mqtt_user,
     };
 
     mqtt_client = esp_mqtt_client_init(&mqtt_cfg);
@@ -427,7 +425,6 @@ static void shutdown_halow(void)
     }
 }
 
-#ifdef CONFIG_WIFI_BAND_80211AH
 static void connect_status_callback(enum mmwlan_sta_state sta_state)
 {
     switch (sta_state)
@@ -446,44 +443,45 @@ static void connect_status_callback(enum mmwlan_sta_state sta_state)
             break;
     }
 }
-#endif
 
 static void enter_deep_sleep(void)
 {
     ESP_LOGI(TAG, "Preparing for deep sleep");
 
+    gpio_num_t pir_gpio = (gpio_num_t)birdcam_config.pir_gpio;
+
     // Configure GPIO6 as an input with internal pull-up.
-    ESP_ERROR_CHECK(gpio_reset_pin(GPIO_NUM_6));
-    ESP_ERROR_CHECK(gpio_set_direction(GPIO_NUM_6, GPIO_MODE_INPUT));
-    ESP_ERROR_CHECK(gpio_set_pull_mode(GPIO_NUM_6, GPIO_PULLUP_ONLY));
+    ESP_ERROR_CHECK(gpio_reset_pin(pir_gpio));
+    ESP_ERROR_CHECK(gpio_set_direction(pir_gpio, GPIO_MODE_INPUT));
+    ESP_ERROR_CHECK(gpio_set_pull_mode(pir_gpio, GPIO_PULLUP_ONLY));
 
     // Wait for PIR to become inactive.
     // With the S8050D inverter:
     // LOW  = motion detected
     // HIGH = no motion
-    while (gpio_get_level(GPIO_NUM_6) == 0) {
+    while (gpio_get_level(pir_gpio) == 0) {
         ESP_LOGI(TAG, "Waiting for PIR to become inactive");
         vTaskDelay(pdMS_TO_TICKS(500));
     }
 
     // Configure GPIO6 for RTC operation during deep sleep.
-    ESP_ERROR_CHECK(rtc_gpio_init(GPIO_NUM_6));
+    ESP_ERROR_CHECK(rtc_gpio_init(pir_gpio));
     ESP_ERROR_CHECK(
-        rtc_gpio_set_direction(GPIO_NUM_6, RTC_GPIO_MODE_INPUT_ONLY)
+        rtc_gpio_set_direction(pir_gpio, RTC_GPIO_MODE_INPUT_ONLY)
     );
-    ESP_ERROR_CHECK(rtc_gpio_pullup_en(GPIO_NUM_6));
-    ESP_ERROR_CHECK(rtc_gpio_pulldown_dis(GPIO_NUM_6));
+    ESP_ERROR_CHECK(rtc_gpio_pullup_en(pir_gpio));
+    ESP_ERROR_CHECK(rtc_gpio_pulldown_dis(pir_gpio));
 
     // Wake when GPIO6 goes LOW.
     ESP_ERROR_CHECK(
         esp_sleep_enable_ext1_wakeup(
-            1ULL << GPIO_NUM_6,
+            1ULL << pir_gpio,
             ESP_EXT1_WAKEUP_ANY_LOW
         )
     );
 
-    ESP_LOGI(TAG, "GPIO6 before sleep: %d",
-             gpio_get_level(GPIO_NUM_6));
+    ESP_LOGI(TAG, "PIR GPIO before sleep: %d",
+             gpio_get_level(pir_gpio));
 
     // Also wake at the next hourly boundary
     uint64_t sleep_time_us = time_until_next_hour_us();
@@ -781,7 +779,7 @@ static void capture_task(void *arg)
              session_id);
 
     while (first_burst ||
-           gpio_get_level(PIR_GPIO) == PIR_ACTIVE_LEVEL) {
+           gpio_get_level(birdcam_config.pir_gpio) == PIR_ACTIVE_LEVEL) {
 
         first_burst = false;
 
@@ -847,21 +845,26 @@ static esp_err_t shutdown_wireless(void)
         ip_ready_sem = NULL;
     }
 
-#ifdef CONFIG_WIFI_BAND_80211AH
-    if (mm_sem != NULL) {
-        vSemaphoreDelete(mm_sem);
-        mm_sem = NULL;
-    }
+    if (birdcam_config.wifi_band == BIRDCAM_WIFI_BAND_80211AH) {
+        if (mm_sem != NULL) {
+            vSemaphoreDelete(mm_sem);
+            mm_sem = NULL;
+        }
 
-    /*
-     * Shut down HaLow.
-     */
-    if (halow_initialized) {
-        shutdown_halow();
+        /*
+         * Shut down HaLow.
+         */
+        if (halow_initialized) {
+            shutdown_halow();
+        }
+    } else if (birdcam_config.wifi_band == BIRDCAM_WIFI_BAND_80211N) {
+        //TODO: Implement 802.11N connectivity
+        ESP_LOGI(TAG, "802.11N");
+    } else {
+        //No other bands yet
+        ESP_LOGE(TAG, "802.11 other band");
+        return ESP_FAIL;
     }
-
-#elifdef COFIG_WIFI_BAND_80211N
-#endif
 
     if (event_loop_created) {
         esp_event_loop_delete_default();
@@ -913,68 +916,70 @@ static esp_err_t connect_wireless(void)
     }
     ip_handler_registered = true;
 
-#ifdef CONFIG_WIFI_BAND_80211AH
-    /*
-     * Create HaLow synchronization object.
-     */
-    mm_sem = xSemaphoreCreateBinary();
+    if (birdcam_config.wifi_band == BIRDCAM_WIFI_BAND_80211AH) {
+        /*
+         * Create HaLow synchronization object.
+         */
+        mm_sem = xSemaphoreCreateBinary();
 
-    if (mm_sem == NULL) {
-        ESP_LOGE(TAG, "Failed to create HaLow semaphore");
+        if (mm_sem == NULL) {
+            ESP_LOGE(TAG, "Failed to create HaLow semaphore");
+            goto cleanup;
+        }
+
+        /*
+         * Initialize and connect HaLow.
+         */
+
+        wifi_init_config_t initcfg = WIFI_INIT_CONFIG_DEFAULT();
+
+        err = mmhalow_init(&initcfg);
+        if (err != ESP_OK) {
+            ESP_LOGE(TAG, "HaLow initialization failed: %s", esp_err_to_name(err));
+            goto cleanup;
+        }
+        halow_initialized = true;
+
+        mmhalow_wifi_config_t cfg = {
+            .sta = MMWLAN_STA_ARGS_INIT,
+        };
+
+        memcpy(cfg.sta.ssid, birdcam_config.wifi_ssid, strlen(birdcam_config.wifi_ssid));
+        cfg.sta.ssid_len = strlen(birdcam_config.wifi_ssid);
+
+        memcpy(cfg.sta.passphrase, birdcam_config.wifi_psk, strlen(birdcam_config.wifi_psk));
+        cfg.sta.passphrase_len = strlen(birdcam_config.wifi_psk);
+
+        cfg.sta.security_type = MMWLAN_SAE;
+
+        err = mmhalow_set_config(WIFI_IF_STA, &cfg);
+        if (err != ESP_OK) {
+            ESP_LOGE(TAG, "HaLow configuration failed: %s", esp_err_to_name(err));
+            goto cleanup;
+        }
+
+        ESP_LOGI(TAG, "Connecting to HaLow network");
+
+        err = mmhalow_connect(connect_status_callback);
+        if (err != ESP_OK) {
+            ESP_LOGE(TAG, "HaLow connection request failed: %s", esp_err_to_name(err));
+            goto cleanup;
+        }
+
+        if (xSemaphoreTake(mm_sem, pdMS_TO_TICKS(WIFI_CONNECT_TIMEOUT_MS)) != pdTRUE) {
+            ESP_LOGE(TAG, "HaLow connection timed out");
+            goto cleanup;
+        }
+
+        ESP_LOGI(TAG, "HaLow connected");
+    } else if (birdcam_config.wifi_band == BIRDCAM_WIFI_BAND_80211N) {
+
+        ESP_LOGE(TAG, "802.11n selected, but 2.4 GHz connection support has not been implemented");
+        goto cleanup;
+    } else {
+        ESP_LOGE(TAG, "Invalid Wi-Fi band setting: %" PRId32, birdcam_config.wifi_band);
         goto cleanup;
     }
-
-    /*
-     * Initialize and connect HaLow.
-     */
-
-    wifi_init_config_t initcfg = WIFI_INIT_CONFIG_DEFAULT();
-
-    err = mmhalow_init(&initcfg);
-    if (err != ESP_OK) {
-        ESP_LOGE(TAG, "HaLow initialization failed: %s", esp_err_to_name(err));
-        goto cleanup;
-    }
-    halow_initialized = true;
-
-    mmhalow_wifi_config_t cfg = {
-        .sta = MMWLAN_STA_ARGS_INIT,
-    };
-
-    memcpy(cfg.sta.ssid, WIFI_SSID, strlen(WIFI_SSID));
-    cfg.sta.ssid_len = strlen(WIFI_SSID);
-
-    memcpy(cfg.sta.passphrase, WIFI_PSK, strlen(WIFI_PSK));
-    cfg.sta.passphrase_len = strlen(WIFI_PSK);
-
-    cfg.sta.security_type = MMWLAN_SAE;
-
-    err = mmhalow_set_config(WIFI_IF_STA, &cfg);
-    if (err != ESP_OK) {
-        ESP_LOGE(TAG, "HaLow configuration failed: %s", esp_err_to_name(err));
-        goto cleanup;
-    }
-
-    ESP_LOGI(TAG, "Connecting to HaLow network");
-
-    err = mmhalow_connect(connect_status_callback);
-    if (err != ESP_OK) {
-        ESP_LOGE(TAG, "HaLow connection request failed: %s", esp_err_to_name(err));
-        goto cleanup;
-    }
-
-    if (xSemaphoreTake(mm_sem, pdMS_TO_TICKS(WIFI_CONNECT_TIMEOUT_MS)) != pdTRUE) {
-        ESP_LOGE(TAG, "HaLow connection timed out");
-        goto cleanup;
-    }
-
-    ESP_LOGI(TAG, "HaLow connected");
-
-#elifdef CONFIG_WIFI_BAND_80211N
-    ESP_LOGE(TAG, "802.11N support is not enabled");
-    goto cleanup;
-#else
-#endif
 
     /*
      * Wait for DHCP.
@@ -1174,7 +1179,7 @@ static void initial_boot_time_sync_and_sleep(void)
      */
     ESP_LOGI(TAG, "Starting NTP synchronization");
 
-    esp_sntp_config_t sntp_config = ESP_NETIF_SNTP_DEFAULT_CONFIG(CONFIG_NTP_SERVER);
+    esp_sntp_config_t sntp_config = ESP_NETIF_SNTP_DEFAULT_CONFIG(birdcam_config.ntp_server);
 
     err = esp_netif_sntp_init(&sntp_config);
     if (err != ESP_OK) {
@@ -1232,6 +1237,8 @@ void app_main(void)
      */
     ESP_ERROR_CHECK(nvs_flash_init());
 
+    ESP_ERROR_CHECK(birdcam_config_init());
+
     const esp_partition_t *running_partition = esp_ota_get_running_partition();
     esp_ota_img_states_t ota_state;
     if (esp_ota_get_state_partition(running_partition, &ota_state) == ESP_OK &&
@@ -1247,7 +1254,7 @@ void app_main(void)
     switch(wake_cause) {
         case ESP_SLEEP_WAKEUP_TIMER:
             ESP_LOGI(TAG, "Woken by hourly timer");
-            if (esp_sleep_get_ext1_wakeup_status() & (1ULL << PIR_GPIO)) {
+            if (esp_sleep_get_ext1_wakeup_status() & (1ULL << birdcam_config.pir_gpio)) {
                 ESP_LOGI(TAG, "PIR also fired, proceeding with image capture");
                 goto motion;
             }
@@ -1301,12 +1308,12 @@ motion:
     camera_initialized = true;
 
     // Restore GPIO6 from RTC mode to normal digital GPIO mode.
-    ESP_ERROR_CHECK(rtc_gpio_deinit(PIR_GPIO));
-    ESP_ERROR_CHECK(gpio_reset_pin(PIR_GPIO));
-    ESP_ERROR_CHECK(gpio_set_direction(PIR_GPIO, GPIO_MODE_INPUT));
-    ESP_ERROR_CHECK(gpio_set_pull_mode(PIR_GPIO, GPIO_PULLUP_ONLY));
+    ESP_ERROR_CHECK(rtc_gpio_deinit(birdcam_config.pir_gpio));
+    ESP_ERROR_CHECK(gpio_reset_pin(birdcam_config.pir_gpio));
+    ESP_ERROR_CHECK(gpio_set_direction(birdcam_config.pir_gpio, GPIO_MODE_INPUT));
+    ESP_ERROR_CHECK(gpio_set_pull_mode(birdcam_config.pir_gpio, GPIO_PULLUP_ONLY));
 
-    ESP_LOGI(TAG, "PIR GPIO level: %d", gpio_get_level(PIR_GPIO));
+    ESP_LOGI(TAG, "PIR GPIO level: %d", gpio_get_level(birdcam_config.pir_gpio));
 
     // Give the camera a moment to initialize.
     //vTaskDelay(pdMS_TO_TICKS(300));
