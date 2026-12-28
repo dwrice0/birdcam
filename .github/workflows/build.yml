@@ -1,0 +1,65 @@
+
+name: Birdcam Firmware Build
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+    branches:
+      - main
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Build ESP32-S3 Firmware
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - name: Build with ESP-IDF 5.5.7
+        uses: espressif/esp-idf-ci-action@v1
+        with:
+          esp_idf_version: v5.5.7
+          target: esp32s3
+          path: .
+
+      - name: Check OTA application size
+        run: |
+          APP_BIN="build/birdcam.bin"
+          OTA_SLOT_SIZE=$((0x1A0000))
+
+          if [ ! -f "$APP_BIN" ]; then
+            echo "ERROR: $APP_BIN was not produced"
+            exit 1
+          fi
+
+          APP_SIZE=$(wc -c < "$APP_BIN" | tr -d ' ')
+          echo "Application size: $APP_SIZE bytes"
+          echo "OTA slot size:    $OTA_SLOT_SIZE bytes"
+
+          if [ "$APP_SIZE" -gt "$OTA_SLOT_SIZE" ]; then
+            echo "ERROR: Firmware exceeds OTA partition size"
+            exit 1
+          fi
+
+          echo "Firmware fits in OTA partition."
+
+      - name: Upload firmware artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: birdcam-esp32s3-firmware
+          path: |
+            build/birdcam.bin
+            build/bootloader/bootloader.bin
+            build/partition_table/partition-table.bin
+            build/ota_data_initial.bin
+          if-no-files-found: error
+          retention-days: 14
