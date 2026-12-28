@@ -40,7 +40,6 @@ sdkconfig
 managed_components/
 # If ESP-IDF tools are installed/referenced locally to the project
 .espressif/
-dependencies.lock
 
 # CMake generated files
 CMakeCache.txt
