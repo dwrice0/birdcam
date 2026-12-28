@@ -25,6 +25,8 @@ jobs:
 
       - name: Build with ESP-IDF 5.5.7
         uses: espressif/esp-idf-ci-action@v1
+        env:
+          BIRDCAM_VERSION: ${{ github.ref_name }}
         with:
           esp_idf_version: v5.5.7
           target: esp32s3

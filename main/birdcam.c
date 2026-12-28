@@ -30,6 +30,9 @@
 #include <sys/time.h>
 #include "esp_netif_sntp.h"
 #include "esp_attr.h"
+#include "esp_app_desc.h"
+#include "esp_ota_ops.h"
+#include "ota_update.h"
 
 #define WIFI_SSID CONFIG_WIFI_SSID
 #define WIFI_PSK  CONFIG_WIFI_PSK
@@ -1013,6 +1016,26 @@ static void handle_hourly_wakeup(void)
 
     if (time_synced) {
         ESP_LOGI(TAG, "Clock synchronized with NTP");
+
+        /*
+         * OTA is intentionally limited to hourly check-ins. Do not update
+         * during motion-triggered capture sessions, and do not use HTTPS
+         * until the system clock has been synchronized.
+         */
+        bool update_installed = false;
+        esp_err_t ota_err = ota_check_and_update(&update_installed);
+
+        if (ota_err != ESP_OK) {
+            ESP_LOGW(TAG, "OTA check did not complete: %s",
+                     esp_err_to_name(ota_err));
+        }
+
+        if (update_installed) {
+            ESP_LOGW(TAG, "New firmware selected; shutting down HaLow and rebooting");
+            shutdown_wireless();
+            esp_restart();
+            return;
+        }
     } else {
         ESP_LOGW(TAG, "NTP synchronization failed; using existing clock");
     }
@@ -1064,12 +1087,15 @@ static void handle_hourly_wakeup(void)
 
     uint64_t uptime_seconds = get_uptime_seconds();
 
-    char payload[256];
+    const esp_app_desc_t *app_desc = esp_app_get_description();
+
+    char payload[320];
     int payload_len = snprintf(
         payload,
         sizeof(payload),
         "{"
             "\"event\":\"hourly_checkin\","
+            "\"firmware_version\":\"%s\","
             "\"timestamp_ms\":%" PRId64 ","
             "\"uptime_seconds\":%" PRIu64 ","
             "\"time_synced\":%s,"
@@ -1078,6 +1104,7 @@ static void handle_hourly_wakeup(void)
             "\"free_psram\":%" PRIu32 ","
             "\"rssi_dbm\":%s"
         "}",
+        app_desc->version,
         timestamp_ms,
         uptime_seconds,
         time_synced ? "true" : "false",
@@ -1199,6 +1226,20 @@ void app_main(void)
     bool mqtt_start_attempted = false;
     bool mqtt_ready = false;
 
+    /*
+     * Initialize NVS on every boot before doing application work. A pending
+     * OTA image is confirmed only after this basic persistent-storage check.
+     */
+    ESP_ERROR_CHECK(nvs_flash_init());
+
+    const esp_partition_t *running_partition = esp_ota_get_running_partition();
+    esp_ota_img_states_t ota_state;
+    if (esp_ota_get_state_partition(running_partition, &ota_state) == ESP_OK &&
+        ota_state == ESP_OTA_IMG_PENDING_VERIFY) {
+        ESP_LOGI(TAG, "New OTA image passed initial NVS startup; confirming image");
+        ESP_ERROR_CHECK(esp_ota_mark_app_valid_cancel_rollback());
+    }
+
     esp_sleep_wakeup_cause_t wake_cause = esp_sleep_get_wakeup_cause();
 
     ESP_LOGI(TAG, "Wake-up cause: %d", wake_cause);
@@ -1216,7 +1257,6 @@ void app_main(void)
         case ESP_SLEEP_WAKEUP_UNDEFINED:
             // Don't take a picture on initial power-up.
             ESP_LOGI(TAG, "Initial boot. Synchronizing clock.");
-            ESP_ERROR_CHECK(nvs_flash_init());
             initial_boot_time_sync_and_sleep();
             return;
         case ESP_SLEEP_WAKEUP_EXT1:
@@ -1224,9 +1264,6 @@ void app_main(void)
     }
     ESP_LOGI(TAG, "Motion wake-up detected!");
 motion:
-
-    // Initialize NVS and get the next session ID.
-    ESP_ERROR_CHECK(nvs_flash_init());
 
     uint32_t session_id;
     ESP_ERROR_CHECK(get_next_session_id(&session_id));
