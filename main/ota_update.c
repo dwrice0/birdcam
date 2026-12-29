@@ -49,13 +49,20 @@ static bool is_hex_sha256(const char *value)
 }
 
 /* Accept the simple MAJOR.MINOR.PATCH form used by release tags. */
+
 static bool parse_semver(const char *version, unsigned long parts[3])
 {
     if (version == NULL) {
         return false;
     }
 
+    // Accept an optional leading 'v'.
+    if (*version == 'v' || *version == 'V') {
+        version++;
+    }
+
     const char *p = version;
+
     for (int i = 0; i < 3; i++) {
         if (!isdigit((unsigned char)*p)) {
             return false;
@@ -63,14 +70,19 @@ static bool parse_semver(const char *version, unsigned long parts[3])
 
         char *end = NULL;
         parts[i] = strtoul(p, &end, 10);
-        if (end == p || (i < 2 && *end != '.') ||
+
+        if (end == p ||
+            (i < 2 && *end != '.') ||
             (i == 2 && *end != '\0')) {
             return false;
         }
+
         p = (i < 2) ? end + 1 : end;
     }
+
     return true;
 }
+
 
 static int compare_versions(const char *candidate, const char *running)
 {
@@ -209,9 +221,7 @@ static esp_err_t fetch_manifest(ota_manifest_t *manifest)
     return err;
 }
 
-static esp_err_t calculate_partition_sha256(const esp_partition_t *partition,
-                                             size_t image_size,
-                                             unsigned char digest[32])
+static esp_err_t calculate_partition_sha256(const esp_partition_t *partition, size_t image_size, unsigned char digest[32])
 {
     unsigned char buffer[DOWNLOAD_BUFFER_SIZE];
     mbedtls_sha256_context ctx;
@@ -308,8 +318,7 @@ static esp_err_t firmware_http_event(esp_http_client_event_t *event)
     return ESP_OK;
 }
 
-static esp_err_t download_to_ota_partition(const ota_manifest_t *manifest,
-                                            const esp_partition_t *partition)
+static esp_err_t download_to_ota_partition(const ota_manifest_t *manifest, const esp_partition_t *partition)
 {
     if (manifest->firmware_size > partition->size) {
         ESP_LOGE(TAG, "Firmware (%u) exceeds OTA slot (%u)",
