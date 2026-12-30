@@ -11,7 +11,7 @@
 #include "freertos/event_groups.h"
 #include "driver/gpio.h"
 #include "sdkconfig.h"
-#include "mmhalow.h"
+#include "wireless.h"
 #include "nvs.h"
 #include "nvs_flash.h"
 #include <string.h>
@@ -79,12 +79,7 @@ static EventGroupHandle_t capture_event_group = NULL;
 static QueueHandle_t burst_queue = NULL;
 static QueueHandle_t mqtt_pub_ack_queue = NULL;
 static const char *TAG = "birdcam";
-static SemaphoreHandle_t mm_sem = NULL;
 static SemaphoreHandle_t mqtt_connected_sem = NULL;
-static SemaphoreHandle_t ip_ready_sem = NULL;
-bool event_loop_created = false;
-bool ip_handler_registered = false;
-bool halow_initialized = false;
 static esp_mqtt_client_handle_t mqtt_client = NULL;
 
 static uint64_t get_uptime_seconds(void)
@@ -214,21 +209,6 @@ static esp_err_t mqtt_publish_wait(const char *topic, const void *data, size_t l
     }
 }
 
-static void ip_event_handler(void *arg, esp_event_base_t event_base, int32_t event_id, void *event_data)
-{
-    if (event_base == IP_EVENT &&
-        event_id == IP_EVENT_STA_GOT_IP) {
-
-        ip_event_got_ip_t *event =
-            (ip_event_got_ip_t *)event_data;
-
-        ESP_LOGI(TAG, "Got IP address: " IPSTR,
-                 IP2STR(&event->ip_info.ip));
-
-        xSemaphoreGive(ip_ready_sem);
-    }
-}
-
 static void log_error_if_nonzero(const char *message, int error_code)
 {
     if (error_code != 0) {
@@ -346,7 +326,6 @@ static esp_err_t mqtt_app_start(void)
     return ESP_OK;
 }
 
-
 static esp_err_t publish_heartbeat(const char *event_name, bool time_synced)
 {
     if (event_name == NULL) {
@@ -377,15 +356,15 @@ static esp_err_t publish_heartbeat(const char *event_name, bool time_synced)
      * Read HaLow signal strength.
      */
     char rssi_string[16];
+    int32_t rssi_dbm = INT32_MIN;
 
-    int32_t rssi_dbm = mmwlan_get_rssi();
+    esp_err_t rssi_err = wireless_get_rssi(&rssi_dbm);
 
-    if (rssi_dbm != INT32_MIN) {
-        ESP_LOGI(TAG, "HaLow AP RSSI: %" PRId32 " dBm", rssi_dbm);
-        snprintf(rssi_string, sizeof(rssi_string),
-                 "%" PRId32, rssi_dbm);
+    if (rssi_err == ESP_OK) {
+        ESP_LOGI(TAG, "Wireless AP RSSI: %" PRId32 " dBm", rssi_dbm);
+        snprintf(rssi_string, sizeof(rssi_string), "%" PRId32, rssi_dbm);
     } else {
-        ESP_LOGW(TAG, "Failed to read HaLow AP RSSI");
+        ESP_LOGW(TAG, "Failed to read wireless AP RSSI: %s", esp_err_to_name(rssi_err));
         snprintf(rssi_string, sizeof(rssi_string), "N/A");
     }
 
@@ -510,40 +489,6 @@ static void shutdown_mqtt(void)
 static void shutdown_camera(void)
 {
     esp_camera_deinit();
-}
-
-static void shutdown_halow(void)
-{
-    ESP_LOGI(TAG, "Disconnecting HaLow");
-
-    esp_err_t err = mmhalow_disconnect();
-    if (err != ESP_OK) {
-        ESP_LOGW(TAG, "HaLow disconnect returned 0x%x", err);
-    }
-
-    err = mmhalow_deinit();
-    if (err != ESP_OK) {
-        ESP_LOGE(TAG, "HaLow deinit failed: 0x%x", err);
-    }
-}
-
-static void connect_status_callback(enum mmwlan_sta_state sta_state)
-{
-    switch (sta_state)
-    {
-        case MMWLAN_STA_DISABLED:
-            ESP_LOGI(TAG, "WLAN STA disabled");
-            break;
-
-        case MMWLAN_STA_CONNECTING:
-            ESP_LOGI(TAG, "WLAN STA connecting");
-            break;
-
-        case MMWLAN_STA_CONNECTED:
-            ESP_LOGI(TAG, "WLAN STA connected");
-            xSemaphoreGive(mm_sem);
-            break;
-    }
 }
 
 static void enter_deep_sleep(void)
@@ -928,176 +873,6 @@ static void capture_task(void *arg)
     xEventGroupSetBits(capture_event_group, CAPTURE_DONE_BIT);
 
     vTaskDelete(NULL);
-}
-
-static esp_err_t shutdown_wireless(void)
-{
-    /*
-     * Unregister IP event handler.
-     */
-    if (ip_handler_registered) {
-        esp_event_handler_unregister(IP_EVENT, IP_EVENT_STA_GOT_IP, &ip_event_handler);
-    }
-
-    /*
-     * Release synchronization objects.
-     */
-    if (ip_ready_sem != NULL) {
-        vSemaphoreDelete(ip_ready_sem);
-        ip_ready_sem = NULL;
-    }
-
-    if (birdcam_config.wifi_band == BIRDCAM_WIFI_BAND_80211AH) {
-        if (mm_sem != NULL) {
-            vSemaphoreDelete(mm_sem);
-            mm_sem = NULL;
-        }
-
-        /*
-         * Shut down HaLow.
-         */
-        if (halow_initialized) {
-            shutdown_halow();
-        }
-    } else if (birdcam_config.wifi_band == BIRDCAM_WIFI_BAND_80211N) {
-        //TODO: Implement 802.11N connectivity
-        ESP_LOGI(TAG, "802.11N");
-    } else {
-        //No other bands yet
-        ESP_LOGE(TAG, "802.11 other band");
-        return ESP_FAIL;
-    }
-
-    if (event_loop_created) {
-        esp_event_loop_delete_default();
-    }
-
-    return ESP_OK;
-}
-
-static esp_err_t connect_wireless(void)
-{
-    esp_err_t err;
-
-    /*
-     * Initialize networking infrastructure.
-     */
-    err = esp_netif_init();
-    if (err != ESP_OK && err != ESP_ERR_INVALID_STATE) {
-        ESP_LOGE(TAG, "Network interface initialization failed: %s",
-                 esp_err_to_name(err));
-        goto cleanup;
-    }
-
-    err = esp_event_loop_create_default();
-    if (err != ESP_OK) {
-        ESP_LOGE(TAG, "Event loop creation failed: %s",
-                 esp_err_to_name(err));
-        goto cleanup;
-    }
-    event_loop_created = true;
-
-    /*
-     * Create synchronization object for IP assignment.
-     */
-    ip_ready_sem = xSemaphoreCreateBinary();
-
-    if (ip_ready_sem == NULL) {
-        ESP_LOGE(TAG, "Failed to create IP assignment semaphore");
-        goto cleanup;
-    }
-
-    /*
-     * Register for DHCP completion before connecting.
-     */
-    err = esp_event_handler_register(IP_EVENT, IP_EVENT_STA_GOT_IP, &ip_event_handler, NULL);
-
-    if (err != ESP_OK) {
-        ESP_LOGE(TAG, "IP event registration failed: %s", esp_err_to_name(err));
-        goto cleanup;
-    }
-    ip_handler_registered = true;
-
-    if (birdcam_config.wifi_band == BIRDCAM_WIFI_BAND_80211AH) {
-        /*
-         * Create HaLow synchronization object.
-         */
-        mm_sem = xSemaphoreCreateBinary();
-
-        if (mm_sem == NULL) {
-            ESP_LOGE(TAG, "Failed to create HaLow semaphore");
-            goto cleanup;
-        }
-
-        /*
-         * Initialize and connect HaLow.
-         */
-
-        wifi_init_config_t initcfg = WIFI_INIT_CONFIG_DEFAULT();
-
-        err = mmhalow_init(&initcfg);
-        if (err != ESP_OK) {
-            ESP_LOGE(TAG, "HaLow initialization failed: %s", esp_err_to_name(err));
-            goto cleanup;
-        }
-        halow_initialized = true;
-
-        mmhalow_wifi_config_t cfg = {
-            .sta = MMWLAN_STA_ARGS_INIT,
-        };
-
-        memcpy(cfg.sta.ssid, birdcam_config.wifi_ssid, strlen(birdcam_config.wifi_ssid));
-        cfg.sta.ssid_len = strlen(birdcam_config.wifi_ssid);
-
-        memcpy(cfg.sta.passphrase, birdcam_config.wifi_psk, strlen(birdcam_config.wifi_psk));
-        cfg.sta.passphrase_len = strlen(birdcam_config.wifi_psk);
-
-        cfg.sta.security_type = MMWLAN_SAE;
-
-        err = mmhalow_set_config(WIFI_IF_STA, &cfg);
-        if (err != ESP_OK) {
-            ESP_LOGE(TAG, "HaLow configuration failed: %s", esp_err_to_name(err));
-            goto cleanup;
-        }
-
-        ESP_LOGI(TAG, "Connecting to HaLow network");
-
-        err = mmhalow_connect(connect_status_callback);
-        if (err != ESP_OK) {
-            ESP_LOGE(TAG, "HaLow connection request failed: %s", esp_err_to_name(err));
-            goto cleanup;
-        }
-
-        if (xSemaphoreTake(mm_sem, pdMS_TO_TICKS(WIFI_CONNECT_TIMEOUT_MS)) != pdTRUE) {
-            ESP_LOGE(TAG, "HaLow connection timed out");
-            goto cleanup;
-        }
-
-        ESP_LOGI(TAG, "HaLow connected");
-    } else if (birdcam_config.wifi_band == BIRDCAM_WIFI_BAND_80211N) {
-
-        ESP_LOGE(TAG, "802.11n selected, but 2.4 GHz connection support has not been implemented");
-        goto cleanup;
-    } else {
-        ESP_LOGE(TAG, "Invalid Wi-Fi band setting: %" PRId32, birdcam_config.wifi_band);
-        goto cleanup;
-    }
-
-    /*
-     * Wait for DHCP.
-     */
-    ESP_LOGI(TAG, "Waiting for DHCP IP address");
-
-    if (xSemaphoreTake(ip_ready_sem, pdMS_TO_TICKS(15000)) != pdTRUE) {
-        ESP_LOGE(TAG, "DHCP timed out");
-        goto cleanup;
-    }
-
-    return ESP_OK;
-
-cleanup:
-    err = shutdown_wireless();
-    return ESP_FAIL;
 }
 
 static void handle_hourly_wakeup(void)
