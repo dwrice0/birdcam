@@ -82,14 +82,6 @@ esp_err_t birdcam_config_init(void)
     esp_err_t err;
     bool changed = false;
 
-#if defined(CONFIG_WIFI_BAND_80211AH)
-    const int32_t default_wifi_band = BIRDCAM_WIFI_BAND_80211AH;
-#elif defined(CONFIG_WIFI_BAND_80211N)
-    const int32_t default_wifi_band = BIRDCAM_WIFI_BAND_80211N;
-#else
-    #error "No default Wi-Fi band selected in Kconfig"
-#endif
-
     ESP_LOGI(TAG, "Opening configuration namespace");
 
     err = nvs_open(CONFIG_NAMESPACE, NVS_READWRITE, &handle);
@@ -118,12 +110,8 @@ esp_err_t birdcam_config_init(void)
 
     LOAD_STRING("wifi_ssid", CONFIG_WIFI_SSID, wifi_ssid);
     LOAD_STRING("wifi_psk", CONFIG_WIFI_PSK, wifi_psk);
-
-    LOAD_I32("wifi_band", default_wifi_band, wifi_band);
     LOAD_I32("pir_gpio", CONFIG_PIR_GPIO, pir_gpio);
-
     LOAD_STRING("ntp_server", CONFIG_NTP_SERVER, ntp_server);
-
     LOAD_STRING("mqtt_host", CONFIG_BROKER_HOSTNAME, mqtt_host);
     LOAD_I32("mqtt_port", CONFIG_BROKER_PORT, mqtt_port);
     LOAD_STRING("mqtt_user", CONFIG_BROKER_USERNAME, mqtt_user);
@@ -145,12 +133,7 @@ esp_err_t birdcam_config_init(void)
     }
 
     ESP_LOGI(TAG, "Configuration loaded successfully");
-    ESP_LOGI(TAG, "Wi-Fi band: %s",
-             birdcam_config.wifi_band == BIRDCAM_WIFI_BAND_80211AH
-                 ? "802.11ah"
-                 : "802.11n");
-    ESP_LOGI(TAG, "PIR GPIO: %" PRId32,
-             birdcam_config.pir_gpio);
+    ESP_LOGI(TAG, "PIR GPIO: %" PRId32, birdcam_config.pir_gpio);
 
 cleanup:
     nvs_close(handle);

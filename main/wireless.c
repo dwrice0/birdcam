@@ -31,17 +31,19 @@ esp_err_t wireless_halow_shutdown(void);
 esp_err_t wireless_halow_get_rssi(int32_t *rssi_dbm);
 #endif
 
+#if defined(WIRELESS_USE_WIFI)
+esp_err_t wireless_wifi_connect(void);
+esp_err_t wireless_wifi_shutdown(void);
+esp_err_t wireless_wifi_get_rssi(int32_t *rssi_dbm);
+#endif
+
 static const char *TAG = "wireless";
 
 static SemaphoreHandle_t ip_ready_sem = NULL;
 static bool event_loop_created = false;
 static bool ip_handler_registered = false;
 
-static void ip_event_handler(
-    void *arg,
-    esp_event_base_t event_base,
-    int32_t event_id,
-    void *event_data)
+static void ip_event_handler(void *arg, esp_event_base_t event_base, int32_t event_id, void *event_data)
 {
     (void)arg;
 
@@ -73,8 +75,7 @@ esp_err_t connect_wireless(void)
      */
     err = esp_netif_init();
     if (err != ESP_OK && err != ESP_ERR_INVALID_STATE) {
-        ESP_LOGE(TAG, "ESP-NETIF initialization failed: %s",
-                 esp_err_to_name(err));
+        ESP_LOGE(TAG, "ESP-NETIF initialization failed: %s", esp_err_to_name(err));
         return err;
     }
 
@@ -86,8 +87,7 @@ esp_err_t connect_wireless(void)
     if (err == ESP_OK) {
         event_loop_created = true;
     } else if (err != ESP_ERR_INVALID_STATE) {
-        ESP_LOGE(TAG, "Default event-loop creation failed: %s",
-                 esp_err_to_name(err));
+        ESP_LOGE(TAG, "Default event-loop creation failed: %s", esp_err_to_name(err));
         goto cleanup;
     }
 
@@ -102,15 +102,10 @@ esp_err_t connect_wireless(void)
      * Register before starting the radio connection so a fast DHCP
      * completion cannot be missed.
      */
-    err = esp_event_handler_register(
-        IP_EVENT,
-        IP_EVENT_STA_GOT_IP,
-        ip_event_handler,
-        NULL);
+    err = esp_event_handler_register(IP_EVENT, IP_EVENT_STA_GOT_IP, ip_event_handler, NULL);
 
     if (err != ESP_OK) {
-        ESP_LOGE(TAG, "IP event registration failed: %s",
-                 esp_err_to_name(err));
+        ESP_LOGE(TAG, "IP event registration failed: %s", esp_err_to_name(err));
         goto cleanup;
     }
     ip_handler_registered = true;
@@ -123,17 +118,16 @@ esp_err_t connect_wireless(void)
         goto cleanup;
     }
 #elif defined(WIRELESS_USE_WIFI)
-    ESP_LOGE(TAG,
-             "CONFIG_WIFI_BAND_80211N is selected, but its backend "
-             "has not been implemented yet");
-    err = ESP_ERR_NOT_SUPPORTED;
-    goto cleanup;
+    ESP_LOGI(TAG, "Starting Wi-Fi connection");
+    err = wireless_wifi_connect();
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "Wi-Fi connection failed: %s", esp_err_to_name(err));
+        goto cleanup;
+    }
 #endif
 
     ESP_LOGI(TAG, "Waiting for DHCP IP address");
-    if (xSemaphoreTake(
-            ip_ready_sem,
-            pdMS_TO_TICKS(IP_CONNECT_TIMEOUT_MS)) != pdTRUE) {
+    if (xSemaphoreTake(ip_ready_sem, pdMS_TO_TICKS(IP_CONNECT_TIMEOUT_MS)) != pdTRUE) {
         ESP_LOGE(TAG, "DHCP/IP assignment timed out");
         err = ESP_ERR_TIMEOUT;
         goto cleanup;
@@ -150,8 +144,7 @@ cleanup:
     {
         esp_err_t cleanup_err = shutdown_wireless();
         if (cleanup_err != ESP_OK) {
-            ESP_LOGW(TAG, "Wireless cleanup also failed: %s",
-                     esp_err_to_name(cleanup_err));
+            ESP_LOGW(TAG, "Wireless cleanup also failed: %s", esp_err_to_name(cleanup_err));
         }
     }
 
@@ -166,14 +159,10 @@ esp_err_t shutdown_wireless(void)
      * Stop delivery to our callback before releasing its semaphore.
      */
     if (ip_handler_registered) {
-        esp_err_t err = esp_event_handler_unregister(
-            IP_EVENT,
-            IP_EVENT_STA_GOT_IP,
-            ip_event_handler);
+        esp_err_t err = esp_event_handler_unregister(IP_EVENT, IP_EVENT_STA_GOT_IP, ip_event_handler);
 
         if (err != ESP_OK) {
-            ESP_LOGW(TAG, "IP event unregistration failed: %s",
-                     esp_err_to_name(err));
+            ESP_LOGW(TAG, "IP event unregistration failed: %s", esp_err_to_name(err));
             result = err;
         }
         ip_handler_registered = false;
@@ -191,6 +180,18 @@ esp_err_t shutdown_wireless(void)
     }
 #endif
 
+#if defined(WIRELESS_USE_WIFI)
+    {
+        esp_err_t err = wireless_wifi_shutdown();
+        if (err != ESP_OK) {
+            ESP_LOGW(TAG, "Wi-Fi shutdown failed: %s", esp_err_to_name(err));
+            if (result == ESP_OK) {
+                result = err;
+            }
+        }
+    }
+#endif
+
     if (ip_ready_sem != NULL) {
         vSemaphoreDelete(ip_ready_sem);
         ip_ready_sem = NULL;
@@ -199,8 +200,7 @@ esp_err_t shutdown_wireless(void)
     if (event_loop_created) {
         esp_err_t err = esp_event_loop_delete_default();
         if (err != ESP_OK) {
-            ESP_LOGW(TAG, "Default event-loop deletion failed: %s",
-                     esp_err_to_name(err));
+            ESP_LOGW(TAG, "Default event-loop deletion failed: %s", esp_err_to_name(err));
             if (result == ESP_OK) {
                 result = err;
             }
@@ -220,6 +220,6 @@ esp_err_t wireless_get_rssi(int32_t *rssi_dbm)
 #if defined(WIRELESS_USE_HALOW)
     return wireless_halow_get_rssi(rssi_dbm);
 #elif defined(WIRELESS_USE_WIFI)
-    return ESP_ERR_NOT_SUPPORTED;
+    return wireless_wifi_get_rssi(rssi_dbm);
 #endif
 }
