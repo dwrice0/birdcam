@@ -1,4 +1,5 @@
 
+
 #include <string.h>
 #include <stdbool.h>
 #include <inttypes.h>
@@ -16,61 +17,73 @@ static const char *TAG = "birdcam_config";
 
 birdcam_config_t birdcam_config;
 
-static esp_err_t load_string(
-    nvs_handle_t handle,
-    const char *key,
-    const char *default_value,
-    char *destination,
-    size_t destination_size,
-    bool *changed)
+static esp_err_t load_string(nvs_handle_t handle, const char *key, const char *default_value, char *destination, size_t destination_size, bool *changed)
 {
     size_t required_size = destination_size;
 
-    esp_err_t err = nvs_get_str(
-        handle, key, destination, &required_size);
+    esp_err_t err = nvs_get_str(handle, key, destination, &required_size);
 
     if (err == ESP_ERR_NVS_NOT_FOUND) {
-        if (strlen(default_value) + 1 > destination_size) {
-            return ESP_ERR_INVALID_SIZE;
+        ESP_LOGI(TAG, "Initializing missing NVS string: %s", key);
+    } else if (err != ESP_OK) {
+        return err;
+    } else {
+        /*
+         * Existing NVS value found.
+         * Compare it against the current Kconfig value.
+         */
+        if (strcmp(destination, default_value) == 0) {
+            return ESP_OK;
         }
 
-        strlcpy(destination, default_value, destination_size);
-
-        err = nvs_set_str(handle, key, destination);
-
-        if (err == ESP_OK) {
-            *changed = true;
-        }
-
-        return err;
+        ESP_LOGI(TAG, "Kconfig value changed for %s; updating NVS", key);
     }
 
-    if (err != ESP_OK) {
-        return err;
+    /*
+     * Initialize missing values or replace values that differ
+     * from the current Kconfig configuration.
+     */
+    if (strlen(default_value) + 1 > destination_size) {
+        return ESP_ERR_INVALID_SIZE;
     }
 
-    return ESP_OK;
+    strlcpy(destination, default_value, destination_size);
+
+    err = nvs_set_str(handle, key, destination);
+
+    if (err == ESP_OK) {
+        *changed = true;
+    }
+
+    return err;
 }
 
-static esp_err_t load_i32(
-    nvs_handle_t handle,
-    const char *key,
-    int32_t default_value,
-    int32_t *destination,
-    bool *changed)
+static esp_err_t load_i32(nvs_handle_t handle, const char *key, int32_t default_value, int32_t *destination, bool *changed)
 {
     esp_err_t err = nvs_get_i32(handle, key, destination);
 
     if (err == ESP_ERR_NVS_NOT_FOUND) {
-        *destination = default_value;
-
-        err = nvs_set_i32(handle, key, default_value);
-
-        if (err == ESP_OK) {
-            *changed = true;
+        ESP_LOGI(TAG, "Initializing missing NVS integer: %s", key);
+    } else if (err != ESP_OK) {
+        return err;
+    } else {
+        /*
+         * Existing NVS value found.
+         * Compare it against the current Kconfig value.
+         */
+        if (*destination == default_value) {
+            return ESP_OK;
         }
 
-        return err;
+        ESP_LOGI(TAG, "Kconfig value changed for %s; updating NVS", key);
+    }
+
+    *destination = default_value;
+
+    err = nvs_set_i32(handle, key, default_value);
+
+    if (err == ESP_OK) {
+        *changed = true;
     }
 
     return err;
@@ -87,24 +100,19 @@ esp_err_t birdcam_config_init(void)
     err = nvs_open(CONFIG_NAMESPACE, NVS_READWRITE, &handle);
 
     if (err != ESP_OK) {
-        ESP_LOGE(TAG, "Failed to open NVS: %s",
-                 esp_err_to_name(err));
+        ESP_LOGE(TAG, "Failed to open NVS: %s", esp_err_to_name(err));
         return err;
     }
 
 #define LOAD_STRING(key, def, field) \
     do { \
-        err = load_string(handle, key, def, \
-                          birdcam_config.field, \
-                          sizeof(birdcam_config.field), \
-                          &changed); \
+        err = load_string(handle, key, def, birdcam_config.field, sizeof(birdcam_config.field), &changed); \
         if (err != ESP_OK) goto cleanup; \
     } while (0)
 
 #define LOAD_I32(key, def, field) \
     do { \
-        err = load_i32(handle, key, def, \
-                       &birdcam_config.field, &changed); \
+        err = load_i32(handle, key, def, &birdcam_config.field, &changed); \
         if (err != ESP_OK) goto cleanup; \
     } while (0)
 
@@ -120,16 +128,18 @@ esp_err_t birdcam_config_init(void)
 #undef LOAD_STRING
 #undef LOAD_I32
 
+    /*
+     * Commit all missing or updated configuration values together.
+     */
     if (changed) {
         err = nvs_commit(handle);
 
         if (err != ESP_OK) {
-            ESP_LOGE(TAG, "NVS commit failed: %s",
-                     esp_err_to_name(err));
+            ESP_LOGE(TAG, "NVS commit failed: %s", esp_err_to_name(err));
             goto cleanup;
         }
 
-        ESP_LOGI(TAG, "Missing configuration values initialized from Kconfig");
+        ESP_LOGI(TAG, "Configuration synchronized with current Kconfig values");
     }
 
     ESP_LOGI(TAG, "Configuration loaded successfully");
@@ -139,8 +149,7 @@ cleanup:
     nvs_close(handle);
 
     if (err != ESP_OK) {
-        ESP_LOGE(TAG, "Configuration initialization failed: %s",
-                 esp_err_to_name(err));
+        ESP_LOGE(TAG, "Configuration initialization failed: %s", esp_err_to_name(err));
     }
 
     return err;
