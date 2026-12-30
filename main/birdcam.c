@@ -346,6 +346,108 @@ static esp_err_t mqtt_app_start(void)
     return ESP_OK;
 }
 
+
+static esp_err_t publish_heartbeat(const char *event_name, bool time_synced)
+{
+    if (event_name == NULL) {
+        return ESP_ERR_INVALID_ARG;
+    }
+
+    /*
+     * Collect system information.
+     */
+    struct timeval tv;
+    gettimeofday(&tv, NULL);
+
+    int64_t timestamp_ms =
+        ((int64_t)tv.tv_sec * 1000) + (tv.tv_usec / 1000);
+
+    uint32_t free_heap =
+        (uint32_t)esp_get_free_heap_size();
+
+    uint32_t free_psram =
+        (uint32_t)heap_caps_get_free_size(MALLOC_CAP_SPIRAM);
+
+    uint32_t awake_seconds =
+        (uint32_t)(esp_timer_get_time() / 1000000ULL);
+
+    uint64_t uptime_seconds = get_uptime_seconds();
+
+    /*
+     * Read HaLow signal strength.
+     */
+    char rssi_string[16];
+
+    int32_t rssi_dbm = mmwlan_get_rssi();
+
+    if (rssi_dbm != INT32_MIN) {
+        ESP_LOGI(TAG, "HaLow AP RSSI: %" PRId32 " dBm", rssi_dbm);
+        snprintf(rssi_string, sizeof(rssi_string),
+                 "%" PRId32, rssi_dbm);
+    } else {
+        ESP_LOGW(TAG, "Failed to read HaLow AP RSSI");
+        snprintf(rssi_string, sizeof(rssi_string), "N/A");
+    }
+
+    const esp_app_desc_t *app_desc = esp_app_get_description();
+
+    /*
+     * Construct heartbeat JSON.
+     */
+    char payload[320];
+
+    int payload_len = snprintf(
+        payload,
+        sizeof(payload),
+        "{"
+            "\"event\":\"%s\","
+            "\"firmware_version\":\"%s\","
+            "\"timestamp_ms\":%" PRId64 ","
+            "\"uptime_seconds\":%" PRIu64 ","
+            "\"time_synced\":%s,"
+            "\"awake_seconds\":%" PRIu32 ","
+            "\"free_heap\":%" PRIu32 ","
+            "\"free_psram\":%" PRIu32 ","
+            "\"rssi_dbm\":%s"
+        "}",
+        event_name,
+        app_desc->version,
+        timestamp_ms,
+        uptime_seconds,
+        time_synced ? "true" : "false",
+        awake_seconds,
+        free_heap,
+        free_psram,
+        rssi_string
+    );
+
+    if (payload_len < 0 || payload_len >= sizeof(payload)) {
+        ESP_LOGE(TAG, "Heartbeat payload formatting failed");
+        return ESP_ERR_INVALID_SIZE;
+    }
+
+    ESP_LOGI(TAG, "Publishing heartbeat event: %s", event_name);
+
+    /*
+     * Publish and wait for broker acknowledgment.
+     */
+    esp_err_t err = mqtt_publish_wait(
+        "birdcam/status/heartbeat",
+        payload,
+        (size_t)payload_len
+    );
+
+    if (err == ESP_OK) {
+        ESP_LOGI(TAG, "Heartbeat '%s' successfully delivered",
+                 event_name);
+    } else {
+        ESP_LOGE(TAG, "Heartbeat '%s' publication failed: %s",
+                 event_name, esp_err_to_name(err));
+    }
+
+    return err;
+}
+
 static esp_err_t init_xiao_camera(void)
 {
     camera_config_t config = {
@@ -1068,72 +1170,7 @@ static void handle_hourly_wakeup(void)
 
     ESP_LOGI(TAG, "MQTT connected; publishing heartbeat");
 
-    /*
-     * Construct heartbeat payload.
-     */
-    struct timeval tv;
-    gettimeofday(&tv, NULL);
-
-    int64_t timestamp_ms = ((int64_t)tv.tv_sec * 1000) + (tv.tv_usec / 1000);
-    uint32_t free_heap = (uint32_t)esp_get_free_heap_size();
-    uint32_t free_psram = (uint32_t)heap_caps_get_free_size(MALLOC_CAP_SPIRAM);
-    uint32_t awake_seconds = (uint32_t)(esp_timer_get_time() / 1000000ULL);
-
-    int32_t rssi_dbm = 0;
-    char rssi_string[16];
-    rssi_dbm = mmwlan_get_rssi();
-    if (rssi_dbm != INT32_MIN) {
-        ESP_LOGI(TAG, "HaLow AP RSSI: %" PRId32 " dBm", rssi_dbm);
-        snprintf(rssi_string, sizeof(rssi_string), "%" PRId32, rssi_dbm);
-    } else {
-        ESP_LOGW(TAG, "Failed to read HaLow AP RSSI");
-        snprintf(rssi_string, sizeof(rssi_string), "N/A");
-    }
-
-    uint64_t uptime_seconds = get_uptime_seconds();
-
-    const esp_app_desc_t *app_desc = esp_app_get_description();
-
-    char payload[320];
-    int payload_len = snprintf(
-        payload,
-        sizeof(payload),
-        "{"
-            "\"event\":\"hourly_checkin\","
-            "\"firmware_version\":\"%s\","
-            "\"timestamp_ms\":%" PRId64 ","
-            "\"uptime_seconds\":%" PRIu64 ","
-            "\"time_synced\":%s,"
-            "\"awake_seconds\":%" PRIu32 ","
-            "\"free_heap\":%" PRIu32 ","
-            "\"free_psram\":%" PRIu32 ","
-            "\"rssi_dbm\":%s"
-        "}",
-        app_desc->version,
-        timestamp_ms,
-        uptime_seconds,
-        time_synced ? "true" : "false",
-        awake_seconds,
-        free_heap,
-        free_psram,
-        rssi_string
-    );
-
-    if (payload_len < 0 || payload_len >= sizeof(payload)) {
-        ESP_LOGE(TAG, "Heartbeat payload formatting failed");
-        goto cleanup;
-    }
-
-    /*
-     * Publish heartbeat and wait for broker acknowledgment.
-     */
-    err = mqtt_publish_wait("birdcam/status/heartbeat", payload, (size_t)payload_len);
-
-    if (err == ESP_OK) {
-        ESP_LOGI(TAG, "Hourly heartbeat successfully delivered");
-    } else {
-        ESP_LOGE(TAG, "Hourly heartbeat publication failed: %s", esp_err_to_name(err));
-    }
+    err = publish_heartbeat("hourly_checkin", time_synced);
 
 cleanup:
 
@@ -1163,6 +1200,8 @@ static void initial_boot_time_sync_and_sleep(void)
 {
     esp_err_t err;
     bool sntp_initialized = false;
+    bool mqtt_start_attempted = false;
+    bool time_synced = false;
 
     ESP_LOGI(TAG, "Initial boot: connecting to HaLow for time sync");
 
@@ -1184,39 +1223,82 @@ static void initial_boot_time_sync_and_sleep(void)
     err = esp_netif_sntp_init(&sntp_config);
     if (err != ESP_OK) {
         ESP_LOGE(TAG, "SNTP initialization failed: %s", esp_err_to_name(err));
-        goto cleanup;
-    }
-    sntp_initialized = true;
-
-    err = esp_netif_sntp_sync_wait(pdMS_TO_TICKS(10000));
-
-    if (err == ESP_OK) {
-        struct timeval tv;
-        struct tm utc_time;
-        char time_string[32];
-
-        gettimeofday(&tv, NULL);
-        gmtime_r(&tv.tv_sec, &utc_time);
-
-        strftime(time_string, sizeof(time_string), "%Y-%m-%d %H:%M:%S", &utc_time);
-
-        ESP_LOGI(TAG, "NTP synchronization successful");
-        ESP_LOGI(TAG, "UTC time: %s.%03ld", time_string, (long)(tv.tv_usec / 1000));
     } else {
-        ESP_LOGW(TAG, "NTP synchronization failed: %s", esp_err_to_name(err));
+        sntp_initialized = true;
+
+        err = esp_netif_sntp_sync_wait(pdMS_TO_TICKS(10000));
+
+        if (err == ESP_OK) {
+            struct timeval tv;
+            struct tm utc_time;
+            char time_string[32];
+
+            gettimeofday(&tv, NULL);
+            gmtime_r(&tv.tv_sec, &utc_time);
+
+            strftime(time_string, sizeof(time_string), "%Y-%m-%d %H:%M:%S", &utc_time);
+
+            ESP_LOGI(TAG, "NTP synchronization successful");
+            ESP_LOGI(TAG, "UTC time: %s.%03ld", time_string, (long)(tv.tv_usec / 1000));
+
+            time_synced = true;
+        } else {
+            ESP_LOGW(TAG, "NTP synchronization failed: %s", esp_err_to_name(err));
+        }
     }
 
     initialize_uptime();
-cleanup:
 
     /*
-     * Shut down SNTP and HaLow.
-     */
+    * Create MQTT acknowledgment queue.
+    */
+    mqtt_pub_ack_queue = xQueueCreate(8, sizeof(int));
+
+    if (mqtt_pub_ack_queue == NULL) {
+        ESP_LOGE(TAG, "Failed to create MQTT acknowledgment queue");
+        goto cleanup;
+    }
+
+    /*
+    * Connect to MQTT.
+    */
+    mqtt_start_attempted = true;
+
+    err = mqtt_app_start();
+
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "MQTT connection failed: %s", esp_err_to_name(err));
+        goto cleanup;
+    }
+
+    /*
+    * Publish cold-boot heartbeat.
+    */
+    ESP_LOGI(TAG, "MQTT connected; publishing cold-boot heartbeat");
+
+    err = publish_heartbeat("cold_boot", time_synced);
+
+cleanup:
+
     if (sntp_initialized) {
         esp_netif_sntp_deinit();
     }
 
+    if (mqtt_start_attempted) {
+        shutdown_mqtt();
+    }
+
+    if (mqtt_pub_ack_queue != NULL) {
+        vQueueDelete(mqtt_pub_ack_queue);
+        mqtt_pub_ack_queue = NULL;
+    }
+
     err = shutdown_wireless();
+    if (err != ESP_OK) {
+        ESP_LOGW(TAG, "Failure shutting down wireless");
+    }
+
+    ESP_LOGI(TAG, "Initial boot check-in complete.");
 
     ESP_LOGI(TAG, "Initial boot time synchronization complete.");
 
