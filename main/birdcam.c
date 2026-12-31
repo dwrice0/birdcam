@@ -908,14 +908,74 @@ static void handle_hourly_wakeup(void)
         esp_err_t ota_err = ota_check_and_update(&update_installed);
 
         if (ota_err != ESP_OK) {
-            ESP_LOGW(TAG, "OTA check did not complete: %s",
-                     esp_err_to_name(ota_err));
+            ESP_LOGW(TAG, "OTA check did not complete: %s", esp_err_to_name(ota_err));
         }
 
         if (update_installed) {
-            ESP_LOGW(TAG, "New firmware selected; shutting down HaLow and rebooting");
-            shutdown_wireless();
+            ESP_LOGW(TAG, "New firmware selected");
+
+            /*
+             * Create MQTT acknowledgment queue before starting MQTT.
+             */
+            mqtt_pub_ack_queue = xQueueCreate(8, sizeof(int));
+
+            if (mqtt_pub_ack_queue == NULL) {
+                ESP_LOGE(TAG,
+                         "Failed to create MQTT acknowledgment queue");
+            } else {
+
+                /*
+                 * Connect to MQTT to publish the final upgrade heartbeat.
+                 */
+                mqtt_start_attempted = true;
+
+                err = mqtt_app_start();
+
+                if (err == ESP_OK) {
+                    ESP_LOGI(TAG, "MQTT connected; publishing upgrade heartbeat");
+
+                    err = publish_heartbeat("upgrade", time_synced);
+
+                    if (err != ESP_OK) {
+                        ESP_LOGW(TAG, "Upgrade heartbeat publication failed: %s", esp_err_to_name(err));
+                    }
+                } else {
+                    ESP_LOGW(TAG, "MQTT connection failed; skipping upgrade heartbeat: %s", esp_err_to_name(err));
+                }
+            }
+
+            /*
+             * Shut down MQTT before disconnecting wireless.
+             */
+            if (mqtt_start_attempted) {
+                shutdown_mqtt();
+                mqtt_start_attempted = false;
+            }
+
+            /*
+             * Delete MQTT acknowledgment queue.
+             */
+            if (mqtt_pub_ack_queue != NULL) {
+                vQueueDelete(mqtt_pub_ack_queue);
+                mqtt_pub_ack_queue = NULL;
+            }
+
+            /*
+             * Shut down wireless transport.
+             */
+            err = shutdown_wireless();
+
+            if (err != ESP_OK) {
+                ESP_LOGW(TAG,
+                         "Wireless shutdown failed: %s", esp_err_to_name(err));
+            }
+
+            ESP_LOGI(TAG, "Restarting into upgraded firmware");
+
+            vTaskDelay(pdMS_TO_TICKS(250));
+
             esp_restart();
+
             return;
         }
     } else {
