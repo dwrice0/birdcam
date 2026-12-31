@@ -978,7 +978,7 @@ static void initial_boot_time_sync_and_sleep(void)
     bool mqtt_start_attempted = false;
     bool time_synced = false;
 
-    ESP_LOGI(TAG, "Initial boot: connecting to HaLow for time sync");
+    ESP_LOGI(TAG, "Initial boot: connecting to wireless for time sync");
 
     err = connect_wireless();
     if (err != ESP_OK) {

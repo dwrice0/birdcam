@@ -16,10 +16,53 @@ static const char *TAG = "wireless_wifi";
 static esp_netif_t *wifi_sta_netif = NULL;
 static bool wifi_initialized = false;
 static bool wifi_started = false;
+static SemaphoreHandle_t wifi_connected_sem = NULL;
+static bool wifi_event_handler_registered = false;
+
+static void wifi_event_handler(void *arg, esp_event_base_t event_base, int32_t event_id, void *event_data)
+{
+    if (event_base == WIFI_EVENT) {
+
+        switch (event_id) {
+
+            case WIFI_EVENT_STA_START:
+                ESP_LOGI(TAG, "Wi-Fi station started");
+                break;
+
+            case WIFI_EVENT_STA_CONNECTED:
+                ESP_LOGI(TAG, "Connected to Wi-Fi access point");
+
+                if (wifi_connected_sem != NULL) {
+                    xSemaphoreGive(wifi_connected_sem);
+                }
+                break;
+
+            case WIFI_EVENT_STA_DISCONNECTED: {
+                wifi_event_sta_disconnected_t *event = (wifi_event_sta_disconnected_t *)event_data;
+
+                ESP_LOGW(TAG, "Wi-Fi disconnected; reason: %d", event->reason);
+                break;
+            }
+
+            default:
+                break;
+        }
+    }
+}
 
 esp_err_t wireless_wifi_shutdown(void)
 {
     esp_err_t result = ESP_OK;
+
+    if (wifi_event_handler_registered) {
+        result = esp_event_handler_unregister(WIFI_EVENT, ESP_EVENT_ANY_ID, &wifi_event_handler);
+
+        if (result != ESP_OK) {
+            ESP_LOGW(TAG, "Unregistering Wi-Fi event handler failed: %s", esp_err_to_name(result));
+        }
+
+        wifi_event_handler_registered = false;
+    }
 
     if (wifi_started) {
         esp_err_t err = esp_wifi_disconnect();
@@ -53,6 +96,10 @@ esp_err_t wireless_wifi_shutdown(void)
         wifi_sta_netif = NULL;
     }
 
+    if (wifi_connected_sem != NULL) {
+        vSemaphoreDelete(wifi_connected_sem);
+        wifi_connected_sem = NULL;
+    }
     return result;
 }
 
@@ -117,6 +164,16 @@ esp_err_t wireless_wifi_connect(void)
         goto fail;
     }
 
+    wifi_connected_sem = xSemaphoreCreateBinary();
+    if (wifi_connected_sem == NULL) {
+        ESP_LOGE(TAG, "Failed to create Wi-Fi connection semaphore");
+        err = ESP_ERR_NO_MEM;
+        goto fail;
+    }
+
+    ESP_ERROR_CHECK(esp_event_handler_register(WIFI_EVENT, ESP_EVENT_ANY_ID, &wifi_event_handler, NULL));
+    wifi_event_handler_registered = true;
+
     err = esp_wifi_start();
     if (err != ESP_OK) {
         ESP_LOGE(TAG, "Starting Wi-Fi failed: %s", esp_err_to_name(err));
@@ -131,6 +188,14 @@ esp_err_t wireless_wifi_connect(void)
         ESP_LOGE(TAG, "Wi-Fi connection request failed: %s", esp_err_to_name(err));
         goto fail;
     }
+
+    if (xSemaphoreTake(wifi_connected_sem, pdMS_TO_TICKS(15000)) != pdTRUE) {
+        ESP_LOGE(TAG, "Wi-Fi association timed out");
+        err = ESP_ERR_TIMEOUT;
+        goto fail;
+    }
+
+    ESP_LOGI(TAG, "Wi-Fi association successful");
 
     return ESP_OK;
 
