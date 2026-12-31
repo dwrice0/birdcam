@@ -40,7 +40,7 @@ jobs:
 
           VERSION="${GITHUB_REF_NAME#v}"
           APP_BIN="build/birdcam.bin"
-          OTA_SLOT_SIZE=$((0x1A0000))
+          OTA_SLOT_SIZE=$((0x240000))
 
           if [ ! -f "$APP_BIN" ]; then
             echo "ERROR: Firmware binary not found"
