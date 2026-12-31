@@ -1,20 +1,27 @@
-
-
 #include <string.h>
 #include <stdbool.h>
 #include <inttypes.h>
-
 #include "sdkconfig.h"
 #include "nvs.h"
 #include "nvs_flash.h"
 #include "esp_log.h"
-
 #include "birdcam_config.h"
 
-static const char *TAG = "birdcam_config";
+/*
+ * The selected Kconfig band is used only as the initial
+ * default when no wifi_band value exists in NVS.
+ */
+#if defined(CONFIG_WIFI_BAND_80211AH) && CONFIG_WIFI_BAND_80211AH
+#define CONFIG_WIFI_BAND_DEFAULT BIRDCAM_WIFI_BAND_HALOW
+#elif defined(CONFIG_WIFI_BAND_80211N) && CONFIG_WIFI_BAND_80211N
+#define CONFIG_WIFI_BAND_DEFAULT BIRDCAM_WIFI_BAND_WIFI
+#else
+#error "Select a default wireless band in Kconfig"
+#endif
 
 #define CONFIG_NAMESPACE "birdcam_cfg"
 
+static const char *TAG = "birdcam_config";
 birdcam_config_t birdcam_config;
 
 static esp_err_t load_string(nvs_handle_t handle, const char *key, const char *default_value, char *destination, size_t destination_size, bool *changed)
@@ -23,27 +30,18 @@ static esp_err_t load_string(nvs_handle_t handle, const char *key, const char *d
 
     esp_err_t err = nvs_get_str(handle, key, destination, &required_size);
 
-    if (err == ESP_ERR_NVS_NOT_FOUND) {
-        ESP_LOGI(TAG, "Initializing missing NVS string: %s", key);
-    } else if (err != ESP_OK) {
-        return err;
-    } else {
-        /*
-         * Existing NVS value found.
-         * Compare it against the current Kconfig value.
-         */
-        if (strcmp(destination, default_value) == 0) {
-            return ESP_OK;
-        }
-
-        ESP_LOGI(TAG, "Kconfig value changed for %s; updating NVS", key);
+    if (err == ESP_OK && destination[0] != '\0') {
+        ESP_LOGI(TAG, "Loaded existing NVS string: %s", key);
+        return ESP_OK;
     }
 
-    /*
-     * Initialize missing values or replace values that differ
-     * from the current Kconfig configuration.
-     */
-    if (strlen(default_value) + 1 > destination_size) {
+    if (err != ESP_OK && err != ESP_ERR_NVS_NOT_FOUND) {
+        return err;
+    }
+
+    ESP_LOGI(TAG, "Initializing missing or empty NVS string: %s", key);
+
+    if (default_value == NULL || strlen(default_value) + 1 > destination_size) {
         return ESP_ERR_INVALID_SIZE;
     }
 
@@ -62,21 +60,16 @@ static esp_err_t load_i32(nvs_handle_t handle, const char *key, int32_t default_
 {
     esp_err_t err = nvs_get_i32(handle, key, destination);
 
-    if (err == ESP_ERR_NVS_NOT_FOUND) {
-        ESP_LOGI(TAG, "Initializing missing NVS integer: %s", key);
-    } else if (err != ESP_OK) {
-        return err;
-    } else {
-        /*
-         * Existing NVS value found.
-         * Compare it against the current Kconfig value.
-         */
-        if (*destination == default_value) {
-            return ESP_OK;
-        }
-
-        ESP_LOGI(TAG, "Kconfig value changed for %s; updating NVS", key);
+    if (err == ESP_OK) {
+        ESP_LOGI(TAG, "Loaded existing NVS integer: %s = %" PRId32, key, *destination);
+        return ESP_OK;
     }
+
+    if (err != ESP_ERR_NVS_NOT_FOUND) {
+        return err;
+    }
+
+    ESP_LOGI(TAG, "Initializing missing NVS integer: %s", key);
 
     *destination = default_value;
 
@@ -118,6 +111,7 @@ esp_err_t birdcam_config_init(void)
 
     LOAD_STRING("wifi_ssid", CONFIG_WIFI_SSID, wifi_ssid);
     LOAD_STRING("wifi_psk", CONFIG_WIFI_PSK, wifi_psk);
+    LOAD_I32("wifi_band", CONFIG_WIFI_BAND_DEFAULT, wifi_band);
     LOAD_I32("pir_gpio", CONFIG_PIR_GPIO, pir_gpio);
     LOAD_STRING("ntp_server", CONFIG_NTP_SERVER, ntp_server);
     LOAD_STRING("mqtt_host", CONFIG_BROKER_HOSTNAME, mqtt_host);
@@ -139,7 +133,7 @@ esp_err_t birdcam_config_init(void)
             goto cleanup;
         }
 
-        ESP_LOGI(TAG, "Configuration synchronized with current Kconfig values");
+        ESP_LOGI(TAG, "Missing configuration values initialized from Kconfig");
     }
 
     ESP_LOGI(TAG, "Configuration loaded successfully");
