@@ -99,6 +99,9 @@ esp_err_t wireless_halow_connect(void)
         return err;
     }
 
+    mmwlan_set_power_save_mode(MMWLAN_PS_DISABLED);
+    ESP_LOGI(TAG, "HaLow PS disabled");
+
     ESP_LOGI(TAG, "Connecting to HaLow network");
 
     err = mmhalow_connect(connect_status_callback);
